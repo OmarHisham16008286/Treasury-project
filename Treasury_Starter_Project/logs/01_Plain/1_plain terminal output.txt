@@ -1,0 +1,20 @@
+server:
+(.venv) C:\Users\Asus\TeamCrypto-Treasury\Treasury_Starter_Project>python -m treasury.server --weak no-encryption
+server   20:02:26  running with --weak no-encryption
+server   20:02:26  listening on 127.0.0.1:5050
+server   20:02:49  handshake from M1: certificate OK (group 16008286)
+server   20:02:49  handshake from M1: signature OK (group 16008286)
+server   20:02:49  handshake complete with M1; application frames are UNENCRYPTED (--weak no-encryption)
+server   20:02:49  registered login key for M1: X_M=e69b9ea3
+server   20:02:50  login M1: R=e3137d3d e=797e4248 z=1c2f3dda g^z = R*X^e: OK
+
+
+M1:
+(.venv) C:\Users\Asus\TeamCrypto-Treasury\Treasury_Starter_Project>python -m treasury.member --name M1 --weak no-encryption
+M1       20:02:49  server certificate OK (group 16008286)
+M1       20:02:49  server signature OK
+M1       20:02:49  handshake complete; application frames are UNENCRYPTED (--weak no-encryption)
+M1       20:02:49  registration: {'type': 'register-ack', 'ok': True}
+M1       20:02:50  login result: {'type': 'login-result', 'ok': True}
+Logged in. Commands: 'spend AMOUNT REASON', 'raw OP JSON_BODY', 'quit'
+M1> 

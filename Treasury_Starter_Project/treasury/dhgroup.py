@@ -1,0 +1,31 @@
+"""RFC 3526 Group 14 (2048-bit MODP) parameters used for login and the
+future treasury key (Milestone 2). p is the RFC value, q = (p-1)/2 is
+prime, and g = 4 generates the subgroup of order q, per the handout."""
+
+_P_HEX = (
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+    "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+    "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+    "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+    "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+    "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+    "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+    "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+)
+
+P = int(_P_HEX, 16)
+Q = (P - 1) // 2
+G = 4
+
+assert pow(G, Q, P) == 1, "g must generate the order-q subgroup"
+
+
+def is_valid_group_element(u: int) -> bool:
+    """A received group element u is accepted only if 1 < u < p and
+    u^q mod p == 1 (membership in the order-q subgroup)."""
+    if not (1 < u < P):
+        return False
+    return pow(u, Q, P) == 1

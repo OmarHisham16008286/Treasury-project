@@ -1,0 +1,43 @@
+server:
+
+(.venv) C:\Users\Asus\TeamCrypto-Treasury\Treasury_Starter_Project>python -m treasury.server --weak unsigned-handshake
+server   20:21:22  running with --weak unsigned-handshake
+server   20:21:22  listening on 127.0.0.1:5050
+server   20:21:54  handshake from M1: certificate OK (group 16008286)
+server   20:21:54  weak unsigned-handshake: skipping handshake signature checks for M1
+server   20:21:54  secure channel established with M1
+server   20:21:54  registered login key for M1: X_M=e69b9ea3
+server   20:21:54  login M1: R=e0db450f e=e267b286 z=6a4cb0e8 g^z = R*X^e: OK
+server   20:21:58  request M1 seq 12 spend {'amount': 50, 'reason': 'pizza'}: signature OK, added to ledger
+
+Mallory:
+
+.venv) C:\Users\Asus\TeamCrypto-Treasury\Treasury_Starter_Project>python -m treasury.mallory --attack A1 --weak unsigned-handshake
+mallory  20:21:38  selected A1 using weakness unsigned-handshake
+mallory  20:21:38  mallory (A1 proxy) listening on 127.0.0.1:6000
+mallory  20:21:54  A1: intercepted handshake start from M1 (('127.0.0.1', 64353))
+mallory  20:21:54  A1: two live channels established (M1<->mallory<->server); relaying + logging
+mallory  20:21:54  M1->server: {'type': 'register', 'X_M': 'e69b9ea33aa064ac25c2ab5cc8e1ea2b5f9f5550981b9db46560784a050ef7c8ef55e40bc16a2d24bbdb2ab77525d17c1d0de0acf5e8db719a5489d07ce010ae337164c4c7baa2ff5c2aee57cacc7e8eab7f6c615d485794d7d857aa7e50915e51793750861073843e1893281960d123bf27b7ab229dc0710f514d728b074a84529864de4e8e4031d0ca0621c008bad8a82d4ed54d5cff396c18a680f22425f40c2b2483dcb25186f21bafbf5845b4fa6fd804d206bc2620975e8ae1b879d2949a5c02fec021d6878399d2b31121fd4c4467d493ec970e1a6dbb3803fd8bbe83d77256a4b8eaf931cc5e71b914ada081fe9eeba85a8979af66498f54bda1bc38'}
+mallory  20:21:54  server->M1: {'type': 'register-ack', 'ok': True}
+mallory  20:21:54  M1->server: {'type': 'login-commit', 'R': 'e0db450f4c41f621504ff6ff6df8595c49268ac059802ea5819d22c7edac74ce16b73c3283894b4b1237a406387172e18d62c0834f4efaea97c3a44d059234788cf830bb4dd80f932f6df5bfdb343aa73a3fee08e8b7faf5a11599eb9a399f08f9f2b6276a09ac4a7d43e5b96c3c184253497c490263c6a12291cf5a1715e2a9445600f9d513b2037fcb681d733bbffad79ddc36887c56f04aa6ef592ad65b21e5f8aab2fe3638cf61735f761dbdc67958b5ba7eab38f3c21809c629c703f897cd6212e10dae1d24ed6b3d7301cb2258875326e2c28c68ef346dd30c5499f4a26864aaba9668e3a334fa8892aae7452f1eb1a8c19aaf7f42cc471cb99f1be976'}
+mallory  20:21:54  server->M1: {'type': 'login-challenge', 'e': 'e267b2869851831b60d820c6c5483959'}
+mallory  20:21:54  M1->server: {'type': 'login-response', 'z': '6a4cb0e8288c03acfc30f3d5bdfc29b86e100c7c9d1fe642aefd50f249f1b997568731c5c7eb82efa55026471e99941d9e073dabe5b1877dec828e590224a129725032c6d8c0aa866c13dc8ac9067ed575fc32e50bdf1553794d13d51f51ea4853f6132c346994f8f79b6f9f1f66d699251f127ae1e6255537d485e267b78291d2504ab7f6fb814c179e98040f87523ba06b2c6ca0d3b670c2bc96cb4e39ec48150c910c1867c6778b670f9e672c5f6fd6501c272e16f561bcc317fe7e8fea199b6fef91457b8f51ee06162a65ca06c24b4b327a9e4ec201ff3e59ab72d4dee1294eb18f991bfb224bd961bcd917f7ee21e50a5a6c685b73d38665336ac66b63'}
+mallory  20:21:54  server->M1: {'type': 'login-result', 'ok': True}
+mallory  20:21:58  M1->server: {'op': 'spend', 'seq': 12, 'body': {'amount': 50, 'reason': 'pizza'}, 'sig': '3045022019dc9cb1e3ad81cf349341288658b2d565574838a4b44df857b1e7fda0ae482b022100c43ce02baab53d3ed2543c5b28379fef2538f1ea3ae3707f42e7895d0fef9971', 'type': 'request'}
+mallory  20:21:58  server->M1: {'type': 'request-result', 'ok': True}
+
+
+
+M1:
+
+
+(.venv) C:\Users\Asus\TeamCrypto-Treasury\Treasury_Starter_Project>python -m treasury.member --name M1 --port 6000 --weak unsigned-handshake
+M1       20:21:54  server certificate OK (group 16008286)
+M1       20:21:54  weak unsigned-handshake: not verifying/sending handshake signatures
+M1       20:21:54  secure channel established with server
+M1       20:21:54  registration: {'type': 'register-ack', 'ok': True}
+M1       20:21:54  login result: {'type': 'login-result', 'ok': True}
+Logged in. Commands: 'spend AMOUNT REASON', 'raw OP JSON_BODY', 'quit'
+M1> spend 50 pizza
+M1       20:21:58  request spend seq 12: server says {'type': 'request-result', 'ok': True}
+M1> 
