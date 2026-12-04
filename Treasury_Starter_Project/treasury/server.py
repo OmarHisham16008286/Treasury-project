@@ -1,19 +1,24 @@
-"""Milestone 1 secure treasury server: signed handshake, AES-GCM channel,
-interactive login, and signed/replay-protected requests."""
+"""Milestone 1+2 secure treasury server: signed handshake, AES-GCM channel,
+interactive/non-interactive login, signed/replay-protected requests, and
+the Milestone 2 threshold vault (commitments, decryption shares, combine)."""
 import argparse
+import base64
+import json
 import socket
 import threading
+from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .certificates import verify_certificate
 from .channel import (
     SecureChannel, SecureChannelError, derive_directional_keys,
     handshake_signing_transcript,
 )
-from .config import GROUP, HOST, MEMBER_NAMES, SERVER_PORT, validate_group
+from .config import DATA_DIR, GROUP, HOST, SERVER_PORT, load_group_params, validate_group
 from .dhgroup import G, P, Q
 from .encoding import canonical_json
 from .framing import ProtocolError, recv_json, send_json
@@ -23,6 +28,7 @@ from .login import generate_challenge, verify_interactive_login, verify_noninter
 from .logging_utils import get_logger
 from .requests import verify_request
 from .secure_io import recv_app, send_app
+from .vault_crypto import combine_shares, elgamal_decrypt, verify_decryption_share, verification_key
 
 # Server-wide state, shared across all member connections/threads.
 _lock = threading.Lock()
@@ -30,6 +36,13 @@ _registered_X_M: dict[str, int] = {}
 _last_sequence: dict[str, int] = {}
 _ledger: list[dict] = []
 _used_login_nonces: set[int] = set()  # every N ever accepted, across all connections
+
+# Milestone 2 vault SESSION state (not founder-authored data -- see
+# load_vault_commitments/load_vault_ciphertext below for that).
+_vault_round_shares: dict[int, int] = {}   # member index -> accepted d_i, for the CURRENT round
+_vault_opened = False
+_vault_plaintext: bytes | None = None
+_vault_opened_members: list[int] = []
 
 
 def _hex(n: int) -> str:
@@ -40,11 +53,71 @@ def _short(hex_str: str) -> str:
     return hex_str[:8]
 
 
+def _member_index(name: str) -> int:
+    return int(name[1:])
+
+
+def load_vault_commitments() -> dict | None:
+    """Reads runtime/data/vault_commitments.json, written once by founder.py.
+    Re-read on every request (not cached) so a fresh founder setup is picked
+    up without restarting the server. Returns None if not set up yet."""
+    path = Path(DATA_DIR) / "vault_commitments.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {"Cs": [int(c, 16) for c in data["Cs"]], "Cs_hex": data["Cs"], "sig": data["sig"]}
+
+
+def load_vault_ciphertext() -> dict | None:
+    """Reads runtime/data/vault_ciphertext.json, written once by founder.py."""
+    path = Path(DATA_DIR) / "vault_ciphertext.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        "c1": int(data["c1"], 16), "c2": int(data["c2"], 16),
+        "c1_hex": data["c1"], "c2_hex": data["c2"],
+        "nonce": bytes.fromhex(data["nonce"]), "nonce_hex": data["nonce"],
+        "ciphertext": bytes.fromhex(data["ciphertext"]), "ciphertext_hex": data["ciphertext"],
+        "file_hash": data["file_hash"], "sig": data["sig"],
+    }
+
+
+def _try_combine_and_open(log, t_val: int, vc: dict) -> None:
+    """Caller must hold _lock. Attempts to open the vault if the current
+    round has >= t accepted shares and it isn't already open."""
+    global _vault_opened, _vault_plaintext, _vault_opened_members
+    if _vault_opened or len(_vault_round_shares) < t_val:
+        return
+    D = combine_shares(_vault_round_shares, Q, P)
+    m = elgamal_decrypt(vc["c2"], D, P)
+    from .vault_crypto import derive_vault_key
+    key = derive_vault_key(m, P)
+    try:
+        plaintext = AESGCM(key).decrypt(vc["nonce"], vc["ciphertext"], None)
+    except Exception:
+        log.warning("vault combine with members %s: AES-GCM decryption FAILED -- "
+                   "vault NOT opened (a bad share likely got through)",
+                   sorted(_vault_round_shares.keys()))
+        return
+    _vault_opened = True
+    _vault_plaintext = plaintext
+    _vault_opened_members = sorted(_vault_round_shares.keys())
+    from .encoding import sha256
+    log.info("VAULT OPENED using members %s (%d bytes, sha256=%s)",
+             _vault_opened_members, len(plaintext), sha256(plaintext).hex()[:16])
+
+
 def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
     member_name = None
+    t_val, n_val, member_names = load_group_params()  # fresh per connection: founder may have (re)run since server start
     try:
         first = recv_json(conn)
-        if not isinstance(first, dict) or "cert" not in first or "X" not in first:
+        if not isinstance(first, dict):
+            log.warning("malformed initial message from %s", addr)
+            return
+
+        if "cert" not in first or "X" not in first:
             log.warning("handshake from %s: malformed initial message", addr)
             return
 
@@ -52,7 +125,7 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
         X_hex = first["X"]
         member_name = member_cert.get("name") if isinstance(member_cert, dict) else None
 
-        if member_name not in MEMBER_NAMES:
+        if member_name not in member_names:
             log.warning("handshake from %s: unexpected member name %r", addr, member_name)
             return
         if not verify_certificate(member_cert, identity.founder_public_key, member_name):
@@ -146,7 +219,7 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
                 pending_R, pending_e = None, None
 
             elif mtype == "noninteractive-login-request":
-                pending_N = generate_challenge()  # a fresh random 128-bit N, same generator as e
+                pending_N = generate_challenge()
                 send_app(conn, channel, {"type": "noninteractive-login-nonce", "N": _hex(pending_N)})
 
             elif mtype == "noninteractive-login-response":
@@ -179,8 +252,14 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
                         _last_sequence[member_name] = msg["seq"]
                         _ledger.append({"name": member_name, "op": msg["op"],
                                          "seq": msg["seq"], "body": msg["body"]})
+                        if msg["op"] == "open-vault":
+                            global _vault_round_shares, _vault_opened, _vault_plaintext, _vault_opened_members
+                            _vault_round_shares, _vault_opened = {}, False
+                            _vault_plaintext, _vault_opened_members = None, []
                     log.info("request %s seq %s %s %s: signature OK, added to ledger",
                              member_name, msg["seq"], msg["op"], msg["body"])
+                    if msg["op"] == "open-vault":
+                        log.info("vault opening round reset by %s; waiting for %d decryption shares", member_name, t_val)
                 else:
                     log.warning("request %s seq %s: signature/sequence check FAILED, rejected",
                                member_name, msg.get("seq"))
@@ -193,6 +272,75 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
                 with _lock:
                     entries = list(_ledger)
                 send_app(conn, channel, {"type": "ledger", "ok": True, "entries": entries})
+
+            elif mtype == "get-commitments":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "commitments", "ok": False, "error": "not logged in"})
+                    continue
+                commitments = load_vault_commitments()
+                if commitments is None:
+                    send_app(conn, channel, {"type": "commitments", "ok": False, "error": "not set up yet"})
+                else:
+                    send_app(conn, channel, {"type": "commitments", "ok": True,
+                                             "Cs": commitments["Cs_hex"], "sig": commitments["sig"]})
+
+            elif mtype == "get-vault-ciphertext":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "vault-ciphertext", "ok": False, "error": "not logged in"})
+                    continue
+                vc = load_vault_ciphertext()
+                if vc is None:
+                    send_app(conn, channel, {"type": "vault-ciphertext", "ok": False, "error": "not set up yet"})
+                else:
+                    send_app(conn, channel, {
+                        "type": "vault-ciphertext", "ok": True,
+                        "c1": vc["c1_hex"], "c2": vc["c2_hex"],
+                        "nonce": vc["nonce_hex"], "ciphertext": vc["ciphertext_hex"], "sig": vc["sig"],
+                    })
+
+            elif mtype == "vault-share":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "vault-share-result", "ok": False, "error": "not logged in"})
+                    continue
+                commitments, vc = load_vault_commitments(), load_vault_ciphertext()
+                if commitments is None or vc is None:
+                    send_app(conn, channel, {"type": "vault-share-result", "ok": False, "error": "vault not set up yet"})
+                    continue
+                i = _member_index(member_name)
+                d_i = int(msg["d"], 16)
+                h_i = verification_key(commitments["Cs"], i, P)
+                if weak == "no-proof":
+                    proof_ok = True
+                    log.warning("weak no-proof: accepting vault share from %s WITHOUT verifying its proof", member_name)
+                else:
+                    T1, T2 = int(msg["T1"], 16), int(msg["T2"], 16)
+                    e, z = int(msg["e"], 16), int(msg["z"], 16)
+                    proof_ok = verify_decryption_share(i, vc["c1"], h_i, d_i, T1, T2, e, z, P, Q, G)
+                if not proof_ok:
+                    log.warning("vault share from %s: proof FAILED, rejected", member_name)
+                    send_app(conn, channel, {"type": "vault-share-result", "ok": False, "error": "proof failed"})
+                    continue
+                with _lock:
+                    _vault_round_shares[i] = d_i
+                    accepted_count = len(_vault_round_shares)
+                    log.info("vault share from %s: accepted (%d/%d so far)", member_name, accepted_count, t_val)
+                    _try_combine_and_open(log, t_val, vc)
+                    opened, members, plaintext = _vault_opened, _vault_opened_members, _vault_plaintext
+                if opened:
+                    send_app(conn, channel, {"type": "vault-share-result", "ok": True, "opened": True,
+                                             "members": members, "plaintext_b64": base64.b64encode(plaintext).decode()})
+                else:
+                    send_app(conn, channel, {"type": "vault-share-result", "ok": True, "opened": False,
+                                             "accepted_so_far": accepted_count, "threshold": t_val})
+
+            elif mtype == "get-vault-result":
+                with _lock:
+                    opened, members, plaintext = _vault_opened, _vault_opened_members, _vault_plaintext
+                if opened:
+                    send_app(conn, channel, {"type": "vault-result", "ok": True, "opened": True,
+                                             "members": members, "plaintext_b64": base64.b64encode(plaintext).decode()})
+                else:
+                    send_app(conn, channel, {"type": "vault-result", "ok": True, "opened": False})
 
             else:
                 log.warning("%s: unknown message type %r", member_name, mtype)
@@ -209,13 +357,16 @@ def main() -> None:
     parser.add_argument("--name", default="server")
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=SERVER_PORT)
-    parser.add_argument("--weak", choices=["unsigned-handshake", "no-encryption"], default=None)
+    parser.add_argument("--weak", choices=["unsigned-handshake", "no-encryption", "no-proof"], default=None)
     args = parser.parse_args()
     validate_group()
     log = get_logger(args.name)
     identity = load_identity(args.name)
     if args.weak:
         log.warning("running with --weak %s", args.weak)
+    t_val, n_val, member_names = load_group_params()
+    log.info("group params at startup: t=%d n=%d members=%s (re-read fresh per connection)",
+             t_val, n_val, member_names)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
