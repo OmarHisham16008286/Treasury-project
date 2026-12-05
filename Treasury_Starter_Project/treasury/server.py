@@ -29,6 +29,7 @@ from .logging_utils import get_logger
 from .requests import verify_request
 from .secure_io import recv_app, send_app
 from .vault_crypto import combine_shares, elgamal_decrypt, verify_decryption_share, verification_key
+from .voting import aggregate_ballots, brute_force_yes_count, verify_ballot
 
 # Server-wide state, shared across all member connections/threads.
 _lock = threading.Lock()
@@ -43,6 +44,12 @@ _vault_round_shares: dict[int, int] = {}   # member index -> accepted d_i, for t
 _vault_opened = False
 _vault_plaintext: bytes | None = None
 _vault_opened_members: list[int] = []
+
+# Milestone 3 vote state. One vote at a time; opened by a signed
+# spending request (op="open-vote"), closed once all n ballots are in
+# and t members have submitted valid decryption-share proofs.
+_vote_round: dict | None = None
+_vote_counter = 0
 
 
 def _hex(n: int) -> str:
@@ -256,10 +263,33 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
                             global _vault_round_shares, _vault_opened, _vault_plaintext, _vault_opened_members
                             _vault_round_shares, _vault_opened = {}, False
                             _vault_plaintext, _vault_opened_members = None, []
+                        if msg["op"] == "open-vote":
+                            global _vote_round, _vote_counter
+                            _vote_counter += 1
+                            _vote_round = {
+                                "vote_number": _vote_counter,
+                                "amount": msg["body"].get("amount"),
+                                "reason": msg["body"].get("reason"),
+                                "opener": member_name,
+                                "ballots": {},
+                                "C1": None, "C2": None, "aggregate_ready": False,
+                                "shares": {},
+                                "opened": False, "total_yes": None, "passed": None,
+                                "decrypt_members": [],
+                            }
+                            log.info("vote #%d OPENED by %s for spend %s %r "
+                                     "(need %d ballots, %d decryption shares)",
+                                     _vote_counter, member_name,
+                                     msg["body"].get("amount"), msg["body"].get("reason"),
+                                     n_val, t_val)
+                            
+
                     log.info("request %s seq %s %s %s: signature OK, added to ledger",
                              member_name, msg["seq"], msg["op"], msg["body"])
                     if msg["op"] == "open-vault":
                         log.info("vault opening round reset by %s; waiting for %d decryption shares", member_name, t_val)
+                    if msg["op"] == "open-vote":
+                        log.info("vote #%d reset by %s", _vote_counter, member_name)    
                 else:
                     log.warning("request %s seq %s: signature/sequence check FAILED, rejected",
                                member_name, msg.get("seq"))
@@ -341,6 +371,168 @@ def handle_connection(conn: socket.socket, addr, identity, weak, log) -> None:
                                              "members": members, "plaintext_b64": base64.b64encode(plaintext).decode()})
                 else:
                     send_app(conn, channel, {"type": "vault-result", "ok": True, "opened": False})
+
+            elif mtype == "get-vote-state":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "vote-state", "ok": False, "error": "not logged in"})
+                    continue
+                with _lock:
+                    vr = _vote_round
+                    if vr is None:
+                        reply = {"type": "vote-state", "ok": False, "error": "no vote open"}
+                    else:
+                        reply = {
+                            "type": "vote-state", "ok": True,
+                            "vote_number": vr["vote_number"],
+                            "amount": vr["amount"], "reason": vr["reason"],
+                            "opener": vr["opener"],
+                            "n": n_val, "t": t_val,
+                            "ballots_count": len(vr["ballots"]),
+                            "ballots_by": sorted(vr["ballots"].keys()),
+                            "aggregate_ready": vr["aggregate_ready"],
+                            "shares_count": len(vr["shares"]),
+                            "shares_by": sorted(f"M{i}" for i in vr["shares"].keys()),
+                            "opened": vr["opened"],
+                        }
+                        if vr["aggregate_ready"]:
+                            reply["C1"] = _hex(vr["C1"])
+                            reply["C2"] = _hex(vr["C2"])
+                        if vr["opened"]:
+                            reply["total_yes"] = vr["total_yes"]
+                            reply["passed"] = vr["passed"]
+                            reply["decrypt_members"] = vr["decrypt_members"]
+                send_app(conn, channel, reply)
+
+            elif mtype == "ballot":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "not logged in"})
+                    continue
+                try:
+                    vote_number = int(msg["vote_number"])
+                    c1 = int(msg["c1"], 16)
+                    c2 = int(msg["c2"], 16)
+                    sig_hex = msg["sig"]
+                except (KeyError, TypeError, ValueError):
+                    send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "malformed ballot"})
+                    continue
+                with _lock:
+                    vr = _vote_round
+                    if vr is None or vr["opened"]:
+                        send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "no open vote"})
+                        continue
+                    if vote_number != vr["vote_number"]:
+                        send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "wrong vote number"})
+                        continue
+                    if member_name in vr["ballots"]:
+                        send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "already voted"})
+                        continue
+                    if not verify_ballot(member_identity_pub, GROUP, member_name,
+                                          vote_number, c1, c2, sig_hex):
+                        log.warning("ballot from %s on vote #%d: signature FAILED, rejected",
+                                    member_name, vote_number)
+                        send_app(conn, channel, {"type": "ballot-result", "ok": False, "error": "signature failed"})
+                        continue
+                    vr["ballots"][member_name] = {"c1": c1, "c2": c2}
+                    count = len(vr["ballots"])
+                    log.info("ballot from %s on vote #%d: signature OK, accepted (%d/%d cast)",
+                             member_name, vote_number, count, n_val)
+                    if count == n_val:
+                        C1, C2 = aggregate_ballots(
+                            [(b["c1"], b["c2"]) for b in vr["ballots"].values()], P)
+                        vr["C1"] = C1
+                        vr["C2"] = C2
+                        vr["aggregate_ready"] = True
+                        log.info("vote #%d: all %d ballots in -- aggregate C1=%s C2=%s ready for decryption",
+                                 vote_number, n_val, _hex(C1)[:8], _hex(C2)[:8])
+                send_app(conn, channel, {"type": "ballot-result", "ok": True,
+                                          "ballots_count": count, "n": n_val})
+
+            elif mtype == "vote-share":
+                if not logged_in:
+                    send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "not logged in"})
+                    continue
+                commitments = load_vault_commitments()
+                if commitments is None:
+                    send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "no commitments"})
+                    continue
+                try:
+                    vote_number = int(msg["vote_number"])
+                    d_i = int(msg["d"], 16)
+                    T1, T2 = int(msg["T1"], 16), int(msg["T2"], 16)
+                    e, z = int(msg["e"], 16), int(msg["z"], 16)
+                except (KeyError, TypeError, ValueError):
+                    send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "malformed vote-share"})
+                    continue
+                with _lock:
+                    vr = _vote_round
+                    if vr is None or not vr["aggregate_ready"]:
+                        send_app(conn, channel, {"type": "vote-share-result", "ok": False,
+                                                  "error": "aggregate not ready"})
+                        continue
+                    if vote_number != vr["vote_number"]:
+                        send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "wrong vote number"})
+                        continue
+                    i = _member_index(member_name)
+                    h_i = verification_key(commitments["Cs"], i, P)
+                    if not verify_decryption_share(i, vr["C1"], h_i, d_i, T1, T2, e, z, P, Q, G):
+                        log.warning("vote-share from %s on vote #%d: proof FAILED, rejected",
+                                    member_name, vote_number)
+                        send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "proof failed"})
+                        continue
+                    if i in vr["shares"]:
+                        send_app(conn, channel, {"type": "vote-share-result", "ok": False, "error": "duplicate"})
+                        continue
+                    vr["shares"][i] = d_i
+                    count = len(vr["shares"])
+                    log.info("vote-share from %s on vote #%d: proof OK, accepted (%d/%d)",
+                             member_name, vote_number, count, t_val)
+                    if count >= t_val and not vr["opened"]:
+                        D = combine_shares(vr["shares"], Q, P)
+                        m = elgamal_decrypt(vr["C2"], D, P)
+                        T_yes = brute_force_yes_count(m, P, G, n_val)
+                        if T_yes is None:
+                            log.warning("vote #%d: brute-force of g^T failed (T > n?)", vote_number)
+                            send_app(conn, channel, {"type": "vote-share-result", "ok": False,
+                                                      "error": "could not recover T"})
+                            continue
+                        passed = T_yes >= t_val
+                        vr["opened"] = True
+                        vr["total_yes"] = T_yes
+                        vr["passed"] = passed
+                        vr["decrypt_members"] = sorted(vr["shares"].keys())
+                        log.info("VOTE #%d CLOSED: total_yes=%d of %d (need %d) -- %s "
+                                 "(decrypted by members %s; individual votes never opened)",
+                                 vote_number, T_yes, n_val, t_val,
+                                 "PASSED" if passed else "FAILED",
+                                 vr["decrypt_members"])
+                        reply = {"type": "vote-share-result", "ok": True, "opened": True,
+                                 "vote_number": vote_number, "total_yes": T_yes,
+                                 "n": n_val, "t": t_val, "passed": passed,
+                                 "decrypt_members": vr["decrypt_members"]}
+                    else:
+                        reply = {"type": "vote-share-result", "ok": True, "opened": False,
+                                 "shares_count": count, "t": t_val}
+                send_app(conn, channel, reply)
+
+            elif mtype == "get-vote-result":
+                with _lock:
+                    vr = _vote_round
+                    if vr is None:
+                        reply = {"type": "vote-result", "ok": False, "error": "no vote yet"}
+                    else:
+                        reply = {
+                            "type": "vote-result", "ok": True,
+                            "vote_number": vr["vote_number"],
+                            "n": n_val, "t": t_val,
+                            "ballots_count": len(vr["ballots"]),
+                            "shares_count": len(vr["shares"]),
+                            "opened": vr["opened"],
+                        }
+                        if vr["opened"]:
+                            reply["total_yes"] = vr["total_yes"]
+                            reply["passed"] = vr["passed"]
+                            reply["decrypt_members"] = vr["decrypt_members"]
+                send_app(conn, channel, reply)
 
             else:
                 log.warning("%s: unknown message type %r", member_name, mtype)
